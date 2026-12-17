@@ -6,12 +6,15 @@ export interface ScreenSummary { id: string; name: string; originalRun: string; 
 export interface ScreenDetails extends ScreenSummary { runs: RunSummary[] }
 export interface PublishedVersion { revision: number; publishedAt: string | null; reviewedAt: string | null; assets: number | null }
 export interface Layer { instanceId:string; asset?:string; control?:string; mask?:string; role?:string; fraction?:number; text?:string; key?:string; rule?:string; section:string; box:number[] }
-export interface Asset { id:string; label:string; category:string; splitLevel:string; size?:number[]; version?:number; publishedRevision?:number; opaque:boolean; sourceRegion:number[]; sliceInsetsPx?:number[]; provenance?:string; similarity?:number | null }
+export interface AtlasCell { id:string; label:string; section:string; x:number; y:number; width:number; height:number; center:number[] }
+export interface AtlasSheet { id:string; section:string; canvas:number; opaque:boolean; cells:AtlasCell[]; capture?:string|null }
+export interface AtlasSingle { id:string; label:string; section:string }
+export interface Asset { id:string; label:string; category:string; splitLevel:string; size?:number[]; version?:number; publishedRevision?:number; opaque:boolean; sourceRegion:number[]; sliceInsetsPx?:number[]; provenance?:string; similarity?:number | null; atlasArt?:{size?:number[]; similarity?:number | null; version?:number} }
 export interface EventRow { id:number; status:string; message:string; time:string }
 export type AssetPhase = 'preparing'|'generating'|'downloading'|'checking'|'reviewing'|'publishing'
 export interface Work {
   id:string; name:string; project:string; size:number[]; status:string; completed:number; planned:number; planVersion?:number;
-  unknownCalls?:{id:string; kind:string; asset?:string|null; requestId:string|null; maxFen:number}[]; closedAfterUnknown?:boolean; resumable?:number; canRestorePlan?:boolean;
+  unknownCalls?:{id:string; kind:string; asset?:string|null; requestId:string|null; maxFen:number; timeout?:boolean}[]; closedAfterUnknown?:boolean; resumable?:number; canRestorePlan?:boolean;
   quotaPause?:{unsent:string[];reviewPending:string[];canResume:boolean};
   screenReview?:{revision:number;status:'pending'|'approved'};
   screenId?:string; mode?:'quick'|'professional'; progressivePublish?:boolean;
@@ -19,8 +22,8 @@ export interface Work {
   analysisWarnings?:{code:'drawing_rule'|'unplaced_asset'|'unclear_layer'|'unclear_asset'|'mixed_layer';instanceId:string;assetId?:string|null;layer:number;message:string;reviewLayers?:string[];excludeByDefault?:boolean}[];
   analysisPhase?:'requesting'|'receiving'|'validating'; assetPhases?:Record<string,AssetPhase>; assetPhaseStarted?:Record<string,string>;
   scope:string; reserved:number; estimated:number|null; revision:number; fixture:boolean; cancel:boolean;
-  reviewCandidates?:Record<string,{id:string; similarity:number | null}>;
-  plan:{assets:Asset[];layers:Layer[]}|null; assets:Record<string,Asset>; failures:Record<string,string>; events:EventRow[]
+  reviewCandidates?:Record<string,{id:string; similarity:number | null; atlas?:boolean}>;
+  plan:{assets:Asset[];layers:Layer[]}|null; atlases?:AtlasSheet[]; atlasSingles?:AtlasSingle[]; assets:Record<string,Asset>; failures:Record<string,string>; events:EventRow[]
 }
 export interface Health { scope:string; provider:string|null; fixture:boolean; analysisMaxFen:number|null }
 export const states:Record<string,string> = {
@@ -29,7 +32,7 @@ export const states:Record<string,string> = {
   uncertain:'结果待核实', quota_paused:'额度暂停', failed:'任务未完成', interrupted:'生产已中断', cancelled:'已取消',
 }
 export function generatedAsset(asset:{provenance?:string}){
-  return asset.provenance==='independent'||asset.provenance==='fixture'
+  return asset.provenance==='independent'||asset.provenance==='fixture'||asset.provenance==='atlas'
 }
 export function yuan(n:number|null) { return n===null ? '待估算' : '¥'+(n/100).toFixed(2) }
 export async function apiResponse(path:string, body?:unknown):Promise<Response> {

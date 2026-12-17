@@ -24,6 +24,7 @@ from .admin import management_router, runtime_flow
 from .admin_auth import admin_auth_router
 from .billing import account_report, check_available
 from .artifacts import ArtifactUnavailable
+from .atlas import mix_plan
 from .contract import SCREEN_ASSET_LIMIT, SCREEN_LAYER_LIMIT, IMAGE_LIMIT, ROOT, marked_similarity_preview, normalized_image, ui_pack
 from .integration import PREFIX as INTEGRATION_PREFIX, integration_router
 from .plan_edits import PlanEdit
@@ -31,6 +32,7 @@ from .providers import ArkProvider
 from .workflow import BUSY, FONT, Conflict, QuotaUnavailable, Workflow, read_json
 
 Identifier = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+AtlasID = Annotated[str, Field(pattern=r"^atlas_[0-9a-f]{8}$")]
 AssetID = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
 Name = Annotated[str, Field(min_length=1, max_length=100)]
 Revision = Annotated[int, Field(gt=0)]
@@ -63,6 +65,7 @@ class ProjectAssetExport(BaseModel):
 
 class Regeneration(BaseModel):
     notes: str = Field(default="", max_length=200)
+    atlas: bool = False
 
 
 def create_app(root: Path, provider=None, *, synchronous=False, database_url=None, headless=False):
@@ -135,15 +138,29 @@ def create_app(root: Path, provider=None, *, synchronous=False, database_url=Non
         else:
             function(*values)
 
+    def public_asset(item):
+        shown = {k: v for k, v in item.items() if k not in {"master", "generation", "contentSha256"}}
+        art = shown.get("atlasArt")
+        if isinstance(art, dict):
+            shown["atlasArt"] = {k: art.get(k) for k in ("size", "similarity", "version")}
+        return shown
+
     def public(run):
         state = workflow.get(run)
         quota = (workflow.quota_options(state) if database_url and
                  state["status"] in {"partial", "failed", "quota_paused", "uncertain", "cancelled"} else None)
-        state["assets"] = {key: {k: v for k, v in item.items() if k not in {"master", "generation", "contentSha256"}}
-                           for key, item in state["assets"].items()}
+        state["assets"] = {key: public_asset(item) for key, item in state["assets"].items()}
         if "reviewCandidates" in state:
-            state["reviewCandidates"] = {key: {k: v for k, v in item.items() if k != "file"}
-                                         for key, item in state["reviewCandidates"].items()}
+            directory = workflow.directory(run)
+            marked = {}
+            for key, item in state["reviewCandidates"].items():
+                atlas = bool(item.get("atlas"))
+                relative = item.get("file")
+                if not atlas and relative and (directory / relative).parent.joinpath("atlas.png").is_file():
+                    atlas = True
+                marked[key] = {k: v for k, v in item.items() if k != "file"}
+                marked[key]["atlas"] = atlas
+            state["reviewCandidates"] = marked
         state.pop("skillRules", None)
         state.pop("deliveryScopes", None)
         state.pop("artifactBucket", None)
@@ -157,7 +174,8 @@ def create_app(root: Path, provider=None, *, synchronous=False, database_url=Non
             if last["kind"] == "analysis" and last["state"] in {"submitted", "returned"}:
                 state["analysisPhase"] = "requesting" if last["state"] == "submitted" else "validating"
         state["unknownCalls"] = [
-            {k: row.get(k) for k in ("id", "kind", "asset", "requestId", "maxFen")}
+            {**{k: row.get(k) for k in ("id", "kind", "asset", "requestId", "maxFen")},
+             "timeout": bool(row.get("timeout"))}
             for row in attempts if row["state"] == "uncertain"
         ]
         if quota:
@@ -168,6 +186,13 @@ def create_app(root: Path, provider=None, *, synchronous=False, database_url=Non
                 state["status"] = "quota_paused"
         if database_url and state["status"] in {"uncertain", "cancelled"}:
             state.update(workflow.resume_options(state))
+        layout = mix_plan(state.get("plan"))
+        for sheet in layout["sheets"]:
+            folder = workflow.atlas_folder(run, sheet["id"])
+            ready = folder and ((folder / "model.png").is_file() or (folder / "generated.png").is_file())
+            sheet["capture"] = folder.name if ready else None
+        state["atlases"] = layout["sheets"]
+        state["atlasSingles"] = layout["singles"]
         return state
 
     def integration_failure(status, code, message):
@@ -427,9 +452,39 @@ def create_app(root: Path, provider=None, *, synchronous=False, database_url=Non
             workflow.put(state, None if state["status"] in BUSY else "cancelled", "已请求停止新的模型请求。")
         return {"id": run}
 
+    @business.post("/api/runs/{run}/atlases/generate", status_code=202)
+    def generate_mix(run: Identifier, workflow=Depends(active_flow)):
+        workflow.begin_mix(run)
+        submit(workflow.produce_mix, run)
+        return {"id": run}
+
+    @business.get("/api/runs/{run}/atlases/{atlas_id}/preview")
+    def atlas_preview(run: Identifier, atlas_id: AtlasID, workflow=Depends(active_flow)):
+        workflow.get(run)
+        return Response(workflow.atlas_preview(run, atlas_id), media_type="image/png",
+                        headers={"Cache-Control": "no-cache"})
+
+    @business.get("/api/runs/{run}/atlases/{atlas_id}/result")
+    def atlas_result(run: Identifier, atlas_id: AtlasID, workflow=Depends(active_flow)):
+        workflow.get(run)
+        return Response(workflow.atlas_result(run, atlas_id), media_type="image/png",
+                        headers={"Cache-Control": "no-cache"})
+
+    @business.get("/api/runs/{run}/atlas-screen")
+    def atlas_screen(run: Identifier, workflow=Depends(active_flow)):
+        workflow.get(run)
+        return Response(workflow.atlas_screen(run), media_type="image/png",
+                        headers={"Cache-Control": "no-cache"})
+
+    @business.post("/api/runs/{run}/atlases/{atlas_id}/generate", status_code=202)
+    def generate_atlas(run: Identifier, atlas_id: AtlasID, workflow=Depends(active_flow)):
+        workflow.begin_atlas(run, atlas_id)
+        submit(workflow.produce_atlas, run, atlas_id)
+        return {"id": run, "atlas": atlas_id}
+
     @business.post("/api/runs/{run}/assets/{asset}/regenerate", status_code=202)
     def regenerate(run: Identifier, asset: AssetID, body: Regeneration, workflow=Depends(active_flow)):
-        workflow.begin_regenerate(run, asset, body.notes)
+        workflow.begin_regenerate(run, asset, body.notes, body.atlas)
         submit(workflow.produce, run, asset, body.notes)
         return {"id": run, "asset": asset}
 
@@ -462,13 +517,20 @@ def create_app(root: Path, provider=None, *, synchronous=False, database_url=Non
     @business.get("/api/runs/{run}/assets/{asset}.png")
     def asset_png(run: Identifier, asset: AssetID, download: bool = False, marked: bool = False,
                   asset_version: Annotated[int | None, Query(gt=0)] = None,
-                  candidate: Annotated[str | None, Query(pattern=r"^[0-9a-f]{32}$")] = None):
+                  candidate: Annotated[str | None, Query(pattern=r"^[0-9a-f]{32}$")] = None,
+                  source: Annotated[str | None, Query(pattern=r"^atlas$")] = None):
         state = workflow.get(run)
         if candidate:
             item = state.get("reviewCandidates", {}).get(asset)
             if not item or item["id"] != candidate:
                 raise HTTPException(404, "该候选图已更新或不可用。")
             path = workflow.artifact(run, item["file"])
+        elif source == "atlas":
+            art = (state.get("assets") or {}).get(asset, {}).get("atlasArt") or {}
+            if not art.get("file"):
+                raise HTTPException(404, "这件没有单独保存的图集裁图。")
+            item = {"similarity": art.get("similarity")}
+            path = workflow.artifact(run, art["file"])
         else:
             item = current_asset(state, asset, asset_version)
             path = workflow.artifact(run, item["master"])
@@ -577,7 +639,7 @@ def create_app(root: Path, provider=None, *, synchronous=False, database_url=Non
         def frontend(client_path: str):
             if client_path == "api" or client_path.startswith(("api/", "integration/")):
                 raise HTTPException(404, "未找到接口。")
-            return FileResponse(dist / "index.html")
+            return FileResponse(dist / "index.html", headers={"Cache-Control": "no-cache"})
 
     return app
 

@@ -1,6 +1,7 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
+from io import BytesIO
 import json
 import logging
 import os
@@ -15,9 +16,10 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from PIL import Image
 from pydantic import ValidationError
 
+from .atlas import crop_box, find_sheet, mix_plan
 from .contract import (
     PlanProblem, SKILL, plan_response_shape, prepare_model_plan, validate_delivery_plan,
-    asset_delivery_scope, asset_reference_region, prompt_for_asset, prompt_for_plan, review_image, snapshot_digest, ui_pack, verify_candidate,
+    asset_delivery_scope, asset_reference_region, prompt_for_asset, prompt_for_atlas, prompt_for_plan, review_image, snapshot_digest, ui_pack, verify_candidate,
 )
 from .delivery_layout import LAYOUT_PROFILE, apply_delivery_layout, measured_visible_bounds, uses_measured_box
 from .plan_edits import MergeAssets, merge_assets, split_asset
@@ -181,7 +183,7 @@ class Workflow:
         state = {"id": run, "project": project, "screenId": screen or run, "name": name, "size": size, "mode": mode, "notes": notes,
                  "reserved": 0, "attempts": [], "assets": {}, "failures": {},
                  "plan": None, "assetPhases": {}, "revision": 0, "fixture": bool(self.provider and self.provider.fixture),
-                 "cancel": False, "scope": "slice", "events": []}
+                 "cancel": False, "scope": "screen", "events": []}
         self.save_new(state, directory / "source.png")
         return run
 
@@ -193,7 +195,7 @@ class Workflow:
     def can_finish_review(self, state, asset):
         return False
 
-    def paid(self, run, kind, cap, callback, *args, asset=None):
+    def paid(self, run, kind, cap, callback, *args, asset=None, notice=None):
         with self.guard(run):
             state = self.get(run)
             finishing_review = kind == "review" and self.can_finish_review(state, asset)
@@ -202,7 +204,7 @@ class Workflow:
             if state["status"] == "quota_paused" and not finishing_review:
                 raise QuotaUnavailable()
             request = uuid4().hex
-            self.reserve_attempt(state, {"id": request, "kind": kind, "asset": asset, "state": "submitted", "maxFen": cap})
+            self.reserve_attempt(state, {"id": request, "kind": kind, "asset": asset, "state": "submitted", "maxFen": cap}, notice)
         token = provider_request_id.set(None)
         progress = provider_progress.set((lambda: self.receive_analysis(run, request)) if kind == "analysis" else None)
         image_progress = provider_image_progress.set(
@@ -213,8 +215,8 @@ class Workflow:
         try:
             try:
                 result = callback(*args)
-            except OutcomeUnknown:
-                self.finish_attempt(run, request, "uncertain")
+            except OutcomeUnknown as error:
+                self.finish_attempt(run, request, "uncertain", detail=str(error))
                 raise
             except (ProviderError, ValueError):
                 self.finish_attempt(run, request, "failed")
@@ -252,6 +254,14 @@ class Workflow:
             state.setdefault("assetPhaseStarted", {})[asset] = datetime.now(timezone.utc).isoformat()
             self.append_event(state, f"{entry['label']} · {message}")
 
+    def note(self, run, message):
+        with self.guard(run):
+            state = self.get(run)
+            if state["cancel"]:
+                return
+            self.append_event(state, message)
+            self.put(state)
+
     def record_asset_progress(self, run, asset, stage, message):
         with self.guard(run):
             state = self.get(run)
@@ -260,24 +270,30 @@ class Workflow:
             self.asset_progress(state, asset, stage, message)
             self.put(state)
 
-    def reserve_attempt(self, state, attempt):
+    def reserve_attempt(self, state, attempt, notice=None):
         state["reserved"] += attempt["maxFen"]
         state["attempts"].append(attempt)
         kind = attempt["kind"]
         if kind == "analysis":
             state["analysisPhase"] = "requesting"
             self.append_event(state, "已发起截图分析，等待模型输出。")
+        elif kind == "generation" and notice:
+            self.append_event(state, notice)
         elif kind == "generation":
             self.asset_progress(state, attempt["asset"], "generating", "正在独立生图。")
         elif kind == "review":
             self.asset_progress(state, attempt["asset"], "reviewing", "正在视觉审核候选图。")
         self.put(state)
 
-    def finish_attempt(self, run, request, status, result=None):
+    def finish_attempt(self, run, request, status, result=None, *, detail=None):
         with self.guard(run):
             state = self.get(run)
             attempt = next(row for row in state["attempts"] if row["id"] == request)
             attempt["state"] = status
+            if detail:
+                attempt["detail"] = detail
+                if "超时" in detail:
+                    attempt["timeout"] = True
             if hasattr(result, "reference"):
                 attempt.update(outputRef=result.reference, requestId=result.request_id, usage=result.usage)
             if provider_request_id.get():
@@ -432,19 +448,359 @@ class Workflow:
             state["plan"] = self.checked_plan(state, remaining).model_dump(mode="json", exclude_none=True)
             self.put(state, "producing", "已确认资产计划，开始生产。")
 
-    def begin_regenerate(self, run, key, notes=""):
+    def begin_atlas(self, run, atlas_id):
         with self.guard(run):
             state = self.get(run)
-            if state["status"] not in {"completed", "partial", "failed"} or not state.get("plan") or not self.provider:
+            if state["status"] not in {"completed", "partial", "failed", "cancelled"} and not self._generation_retry(state) or not state.get("plan") or not self.provider:
+                raise Conflict("当前状态不允许生成图集。")
+            sheet = find_sheet(state["plan"], atlas_id)
+            if sheet is None:
+                raise FileNotFoundError(atlas_id)
+            busy = {row.get("asset") for row in state["attempts"] if row["state"] == "submitted"}
+            if busy.intersection(cell["id"] for cell in sheet["cells"]):
+                raise Conflict("图集里仍有进行中的调用，不能重复发送。")
+            state["cancel"] = False
+            self.put(state, "regenerating", f"正在一次生成 {sheet['canvas']} 图集，共 {len(sheet['cells'])} 张，返回后再拆开。")
+
+    def begin_mix(self, run):
+        with self.guard(run):
+            state = self.get(run)
+            if state["status"] not in {"completed", "partial", "failed", "cancelled"} and not self._generation_retry(state) or not state.get("plan") or not self.provider:
+                raise Conflict("当前状态不允许按图集混合生成。")
+            retrying = state["status"] == "uncertain"
+            sheets, singles = self._mix_batch(state)
+            if not sheets and not singles:
+                raise Conflict("没有可生成的图，或这些图仍有进行中的调用。")
+            if retrying:
+                for key, message in list(state.get("failures", {}).items()):
+                    if message in {"供应商请求结果待核实", "图集请求超时"}:
+                        state["failures"].pop(key, None)
+            state["cancel"] = False
+            verb = "正在重试图集混合生成" if retrying else "正在按图集混合生成"
+            self.put(state, "regenerating", f"{verb} {len(sheets)} 张图集、{len(singles)} 张单图。每张图集一次生图，返回后再拆开。")
+
+    def _generation_retry(self, state):
+        if state["status"] != "uncertain" or not state.get("plan"):
+            return False
+        if any(row["state"] == "submitted" for row in state["attempts"]):
+            return False
+        return any(row["kind"] == "generation" and row["state"] == "uncertain" for row in state["attempts"])
+
+    def _mix_batch(self, state):
+        layout = mix_plan(state["plan"])
+        busy = {row.get("asset") for row in state["attempts"] if row["state"] == "submitted"}
+        sheets = [sheet for sheet in layout["sheets"] if not busy.intersection(cell["id"] for cell in sheet["cells"])]
+        singles = [item for item in layout["singles"] if item["id"] not in busy]
+        return sheets, singles
+
+    def produce_mix(self, run):
+        sheets, singles = self._mix_batch(self.get(run))
+        touched = []
+        for sheet in sheets:
+            current = self.get(run)
+            if current["cancel"] or current["status"] == "uncertain":
+                break
+            touched.extend(cell["id"] for cell in sheet["cells"])
+            if self.produce_atlas(run, sheet["id"], finish=False) == "stop":
+                return
+        by_id = {item["id"]: item for item in self.get(run)["plan"]["assets"]}
+        for item in singles:
+            current = self.get(run)
+            if current["cancel"] or current["status"] == "uncertain":
+                break
+            asset = by_id.get(item["id"])
+            if asset is None:
+                continue
+            touched.append(item["id"])
+            try:
+                self.make_asset(run, asset, "")
+            except OutcomeUnknown:
+                with self.guard(run):
+                    state = self.get(run)
+                    state["failures"][item["id"]] = "供应商请求结果待核实"
+                    self.put(state, "uncertain", f"{asset['label']} 请求结果待核实。")
+                return
+            except (ProviderError, ValueError, Conflict, OSError) as error:
+                with self.guard(run):
+                    state = self.get(run)
+                    state["failures"][item["id"]] = str(error)
+                    self.put(state, message=f"{asset['label']} 未通过：{error}")
+        self._finish_produce(run, touched)
+
+    def atlas_folder(self, run, atlas_id):
+        root = self.directory(run) / "attempt_files"
+        if not root.is_dir():
+            return None
+        found = None
+        rank = None
+        for folder in root.iterdir():
+            marker = folder / "sheet.json"
+            if not marker.is_file():
+                continue
+            try:
+                meta = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if meta.get("id") != atlas_id:
+                continue
+            output = folder / "model.png"
+            if not output.is_file():
+                output = folder / "generated.png"
+            stamp = output.stat().st_mtime if output.is_file() else marker.stat().st_mtime
+            score = (1 if output.is_file() else 0, stamp)
+            if rank is None or score >= rank:
+                found, rank = folder, score
+        return found
+
+    def atlas_preview(self, run, atlas_id):
+        state = self.get(run)
+        sheet = find_sheet(state.get("plan"), atlas_id)
+        if sheet is None:
+            raise FileNotFoundError(atlas_id)
+        folder = self.atlas_folder(run, atlas_id)
+        saved = folder / "atlas.png" if folder else None
+        if saved and saved.is_file():
+            return saved.read_bytes()
+        with Image.open(self.artifact(run, "source.png")) as source:
+            canvas = Image.new("RGBA", (sheet["canvas"], sheet["canvas"]), (0, 0, 0, 0))
+            for cell in sheet["cells"]:
+                left, top, width, height = cell["sourceRegion"]
+                crop = source.crop((left, top, left + width, top + height)).convert("RGBA")
+                if crop.size != (cell["width"], cell["height"]):
+                    crop = crop.resize((cell["width"], cell["height"]), Image.Resampling.LANCZOS)
+                canvas.paste(crop, (cell["x"], cell["y"]), crop)
+            raw = BytesIO()
+            canvas.save(raw, "PNG")
+            return raw.getvalue()
+
+    def atlas_result(self, run, atlas_id):
+        state = self.get(run)
+        sheet = find_sheet(state.get("plan"), atlas_id)
+        if sheet is None:
+            raise FileNotFoundError(atlas_id)
+        folder = self.atlas_folder(run, atlas_id)
+        if folder:
+            for name in ("model.png", "generated.png"):
+                path = folder / name
+                if path.is_file():
+                    return path.read_bytes()
+        fill = (255, 255, 255, 255) if sheet["opaque"] else (0, 0, 0, 0)
+        canvas = Image.new("RGBA", (sheet["canvas"], sheet["canvas"]), fill)
+        directory = self.directory(run)
+        for cell in sheet["cells"]:
+            path = self._atlas_cell_image(state, directory, cell["id"])
+            if path is None:
+                continue
+            with Image.open(path) as crop:
+                image = crop.convert("RGBA")
+                if image.size != (cell["width"], cell["height"]):
+                    image = image.resize((cell["width"], cell["height"]), Image.Resampling.LANCZOS)
+                canvas.paste(image, (cell["x"], cell["y"]), image)
+        raw = BytesIO()
+        canvas.save(raw, "PNG")
+        return raw.getvalue()
+
+    @staticmethod
+    def _atlas_file(item):
+        art = item.get("atlasArt") or {}
+        if art.get("file"):
+            return art["file"]
+        if item.get("provenance") == "atlas" and item.get("master"):
+            return item["master"]
+        return None
+
+    @staticmethod
+    def _atlas_cell_image(state, directory, key):
+        asset = state.get("assets", {}).get(key) or {}
+        relative = Workflow._atlas_file(asset)
+        if relative:
+            path = directory / relative
+            if path.is_file():
+                return path
+        candidate = (state.get("reviewCandidates") or {}).get(key) or {}
+        if candidate.get("atlas") and candidate.get("file"):
+            path = directory / candidate["file"]
+            if path.is_file():
+                return path
+        return None
+
+    def atlas_screen(self, run):
+        state = self.get(run)
+        plan = state.get("plan")
+        if plan is None:
+            raise FileNotFoundError(run)
+        width, height = state["size"]
+        directory = self.directory(run)
+        files = {}
+        for key, item in state.get("assets", {}).items():
+            relative = self._atlas_file(item)
+            if not relative:
+                continue
+            path = directory / relative
+            if path.is_file():
+                files[key] = path
+        for key, item in (state.get("reviewCandidates") or {}).items():
+            if key in files or not item.get("atlas") or not item.get("file"):
+                continue
+            path = directory / item["file"]
+            if path.is_file():
+                files[key] = path
+        if not state.get("revision") or not files:
+            raw = BytesIO()
+            Image.new("RGBA", (width, height), (0, 0, 0, 0)).save(raw, "PNG")
+            return raw.getvalue()
+        folder = self.revision_directory(run, state["revision"])
+        manifest = read_json(folder / "manifest.json")
+        by_id = {item["id"]: item for item in manifest["assets"]}
+        with TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            for key, path in files.items():
+                if key not in by_id:
+                    continue
+                dest = root / "assets" / f"{key}.png"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, dest)
+                with Image.open(dest) as image:
+                    width, height = image.size
+                spec = by_id[key]
+                spec["file"] = f"assets/{key}.png"
+                spec["size"] = [width, height]
+                spec["visibleBounds"] = [0, 0, width, height]
+                spec.pop("sliceInsetsPx", None)
+                spec.pop("displaySize", None)
+            for layer in manifest["layers"]:
+                asset = layer.get("asset")
+                if not asset or asset not in files or asset not in by_id:
+                    layer["hidden"] = True
+            output = root / "screen.png"
+            ui_pack.draw_preview(manifest, by_id, root, output, FONT)
+            return output.read_bytes()
+
+    def produce_atlas(self, run, atlas_id, *, finish=True):
+        state = self.get(run)
+        sheet = find_sheet(state["plan"], atlas_id)
+        if sheet is None:
+            return
+        count = len(sheet["cells"])
+        directory = self.directory(run)
+        working = directory / "attempt_files" / uuid4().hex
+        working.mkdir(parents=True)
+        (working / "sheet.json").write_text(json.dumps({"id": atlas_id}, ensure_ascii=False), encoding="utf-8")
+        reference = working / "atlas.png"
+        source_path = self.artifact(run, "source.png")
+        scale = 1
+        side = sheet["canvas"] * scale
+        with Image.open(source_path) as source:
+            fill = (255, 255, 255, 255) if sheet["opaque"] else (0, 0, 0, 0)
+            canvas = Image.new("RGBA", (side, side), fill)
+            for cell in sheet["cells"]:
+                left, top, width, height = cell["sourceRegion"]
+                crop = source.crop((left, top, left + width, top + height)).convert("RGBA")
+                crop = crop.resize((cell["width"] * scale, cell["height"] * scale), Image.Resampling.LANCZOS)
+                canvas.paste(crop, (cell["x"] * scale, cell["y"] * scale), crop)
+            canvas.save(reference)
+        prompt = prompt_for_atlas(sheet, state["plan"], state.get("deliveryScopes"), scale)
+        notice = (f"正在一次生成整张 {sheet['canvas']} 图集，共 {count} 张。"
+                  "每格只重绘框内的原图，不补全框外内容，返回后再拆开。")
+        try:
+            result = self.paid(run, "generation", self.provider.image_cost, self.provider.generate,
+                               reference, prompt, sheet["opaque"], notice=notice)
+        except OutcomeUnknown as error:
+            with self.guard(run):
+                current = self.get(run)
+                timed_out = "超时" in str(error)
+                for cell in sheet["cells"]:
+                    current["failures"][cell["id"]] = "图集请求超时" if timed_out else "供应商请求结果待核实"
+                self.put(current, "uncertain", "图集请求超时，可点重试。" if timed_out else "图集请求结果待核实。")
+            return "stop"
+        except (ProviderError, ValueError, Conflict, OSError) as error:
+            with self.guard(run):
+                current = self.get(run)
+                for cell in sheet["cells"]:
+                    current["failures"][cell["id"]] = str(error)
+                self.put(current, message=f"图集未通过：{error}")
+            if finish:
+                self._finish_produce(run)
+            return "continue"
+        (working / "model.png").write_bytes(result.data)
+        with Image.open(BytesIO(result.data)) as generated:
+            image = generated.convert("RGBA")
+            if image.size != (side, side):
+                image = image.resize((side, side), Image.Resampling.LANCZOS)
+            image.save(working / "generated.png")
+            plates = [image.crop(crop_box(image, cell, scale, sheet["opaque"])).copy()
+                      for cell in sheet["cells"]]
+        self.note(run, f"图集已返回，正在拆成 {count} 张。")
+        by_id = {item["id"]: item for item in state["plan"]["assets"]}
+        for cell, crop in zip(sheet["cells"], plates):
+            if self.get(run)["cancel"]:
+                break
+            asset = {**by_id[cell["id"]], "sourceRegion": cell["sourceRegion"]}
+            raw = BytesIO()
+            crop.save(raw, "PNG")
+            data = raw.getvalue()
+            cell_path = working / f"{cell['id']}.png"
+            cell_ref = working / f"{cell['id']}-reference.png"
+            try:
+                size = verify_candidate(data, asset["opaque"])
+                cell_path.write_bytes(data)
+                with Image.open(source_path) as source:
+                    left, top, width, height = cell["sourceRegion"]
+                    origin = source.crop((left, top, left + width, top + height))
+                    if min(origin.size) < 128 and max(origin.size) < 2048:
+                        scale = min(128 / min(origin.size), 2048 / max(origin.size), 6)
+                        origin = origin.resize(tuple(round(value * scale) for value in origin.size), Image.Resampling.LANCZOS)
+                    origin.save(cell_ref)
+                if digest(data) == snapshot_digest(source_path):
+                    raise ValueError("参考图不能作为正式资产。")
+                generation = {"provider": self.provider.name, "model": self.provider.image_model,
+                              "outputRef": result.reference, "outputSha256": digest(data), "prompt": prompt,
+                              "atlas": True}
+                if result.request_id:
+                    generation["jobId"] = result.request_id
+                scope = self.get(run).get("deliveryScopes", {}).get(cell["id"]) or asset_delivery_scope(asset, state["plan"])
+                self.review_and_publish(run, asset, cell_ref, cell_path, scope, size, generation, True)
+            except OutcomeUnknown:
+                with self.guard(run):
+                    current = self.get(run)
+                    current["failures"][cell["id"]] = "供应商请求结果待核实"
+                    self.put(current, message=f"{cell['label']} 请求结果待核实，其余格子继续拆分。")
+            except (ProviderError, ValueError, Conflict, OSError) as error:
+                with self.guard(run):
+                    current = self.get(run)
+                    current["failures"][cell["id"]] = str(error)
+                    self.put(current, message=f"{cell['label']} 未通过：{error}")
+        if finish:
+            self._finish_produce(run, [cell["id"] for cell in sheet["cells"]])
+        return "continue"
+
+    def _finish_produce(self, run, failed_keys=()):
+        with self.guard(run):
+            state = self.get(run)
+            unfinished = len(state["assets"]) < state["planned"] or any(key in state["failures"] for key in failed_keys)
+            status = ("cancelled" if state["cancel"] else "failed" if not state["assets"] else
+                      "partial" if unfinished else "completed")
+            self.put(state, status, {"cancelled": "已停止新生产请求。", "failed": "没有可导出的合格资产。",
+                                     "partial": "部分资产可导出，资源包附有缺件清单。",
+                                     "completed": "整屏计划的资产已交付。" if state.get("scope") == "screen" else "当前子区计划的资产已交付。"}[status])
+
+    def begin_regenerate(self, run, key, notes="", atlas=False):
+        with self.guard(run):
+            state = self.get(run)
+            if state["status"] not in {"completed", "partial", "failed", "uncertain"} or not state.get("plan") or not self.provider:
                 raise Conflict("当前状态不允许发起重做。")
             if key not in {asset["id"] for asset in state["plan"]["assets"]}:
                 raise FileNotFoundError(key)
             if any(row.get("asset") == key and row["state"] in {"submitted", "uncertain"} for row in state["attempts"]):
                 raise Conflict("该资产仍有待核实调用，不能重复发送。")
+            state["failures"].pop(key, None)
             state["plan"] = self.checked_plan(state, state["plan"]).model_dump(mode="json", exclude_none=True)
-            state["redo"] = {"asset": key, "notes": notes}
+            label = next(item["label"] for item in state["plan"]["assets"] if item["id"] == key)
+            state["redo"] = {"asset": key, "notes": notes, "atlas": bool(atlas)}
             state.setdefault("assetPhases", {}).pop(key, None)
-            self.put(state, "regenerating", f"正在重做 {key}，保留已有版本。")
+            message = (f"正在重做图集·{label}，单独生成的版本保留。" if atlas
+                       else f"正在重做 {key}，保留已有版本。")
+            self.put(state, "regenerating", message)
 
     def produce(self, run, only=None, notes=""):
         state = self.get(run)
@@ -455,7 +811,8 @@ class Workflow:
             if self.get(run)["cancel"]:
                 break
             try:
-                self.make_asset(run, asset, notes)
+                redo = self.get(run).get("redo") or {}
+                self.make_asset(run, asset, notes, atlas=bool(only and redo.get("atlas") and redo.get("asset") == key))
             except OutcomeUnknown:
                 with self.guard(run):
                     state = self.get(run)
@@ -469,13 +826,16 @@ class Workflow:
                     self.put(state, message=f"{asset['label']} 未通过：{error}")
         with self.guard(run):
             state = self.get(run)
-            status = ("cancelled" if state["cancel"] else "failed" if not state["assets"] else
+            pending = any(row["state"] == "uncertain" for row in state["attempts"])
+            status = ("cancelled" if state["cancel"] else "uncertain" if pending else
+                      "failed" if not state["assets"] else
                       "partial" if len(state["assets"]) < state["planned"] else "completed")
-            self.put(state, status, {"cancelled": "已停止新生产请求。", "failed": "没有可导出的合格资产。",
+            self.put(state, status, {"cancelled": "已停止新生产请求。", "uncertain": "单图已重做。图集请求仍待核实。",
+                                     "failed": "没有可导出的合格资产。",
                                      "partial": "部分资产可导出，资源包附有缺件清单。",
-                                     "completed": "当前子区计划的资产已交付。"}[status])
+                                     "completed": "整屏计划的资产已交付。" if state.get("scope") == "screen" else "当前子区计划的资产已交付。"}[status])
 
-    def make_asset(self, run, asset, notes):
+    def make_asset(self, run, asset, notes, atlas=False):
         key = asset["id"]
         self.record_asset_progress(run, key, "preparing", "正在准备参考图。")
         directory = self.directory(run)
@@ -497,8 +857,9 @@ class Workflow:
         prior = state["failures"].get(key, "") if state["status"] == "regenerating" else ""
         prompt = prompt_for_asset(asset, " ".join((state["notes"], notes)).strip(),
                                   state.get("skillRules", {}).get("generation"), scope=scope, prior_reason=prior)
+        notice = f"正在重做图集·{asset['label']}，单独生成的版本保留。" if atlas else None
         result = self.paid(run, "generation", self.provider.image_cost, self.provider.generate,
-                           reference, prompt, asset["opaque"], asset=key)
+                           reference, prompt, asset["opaque"], asset=key, notice=notice)
         size = verify_candidate(result.data, asset["opaque"])
         image = working / "master.png"
         image.write_bytes(result.data)
@@ -508,11 +869,13 @@ class Workflow:
                       "outputRef": result.reference, "outputSha256": digest(result.data), "prompt": prompt}
         if result.request_id:
             generation["jobId"] = result.request_id
-        self.review_and_publish(run, asset, reference, image, scope, size, generation)
+        if atlas:
+            generation["atlas"] = True
+        self.review_and_publish(run, asset, reference, image, scope, size, generation, atlas)
 
-    def review_and_publish(self, run, asset, reference, image, scope, size, generation):
+    def review_and_publish(self, run, asset, reference, image, scope, size, generation, atlas=False):
         try:
-            review = self.review_asset(run, asset, reference, image, scope)
+            review = self.review_asset(run, asset, reference, image, scope, atlas)
         except QuotaUnavailable:
             self.defer_review(run, asset, reference, image, scope, size, generation)
             raise
@@ -521,26 +884,26 @@ class Workflow:
     def defer_review(self, run, asset, reference, image, scope, size, generation):
         pass
 
-    def review_asset(self, run, asset, reference, image, scope):
+    def review_asset(self, run, asset, reference, image, scope, atlas=False):
         preview = review_image(image, image.with_name("review.png"))
         try:
             review = self.paid(run, "review", self.provider.review_cost, self.provider.review,
                                reference, preview, scope, asset["opaque"], asset=asset["id"])
         except ProviderError:
-            self.keep_candidate(run, asset["id"], image, None)
+            self.keep_candidate(run, asset["id"], image, None, atlas)
             raise
         if not review.approved:
-            self.keep_candidate(run, asset["id"], image, review.similarity)
+            self.keep_candidate(run, asset["id"], image, review.similarity, atlas)
             reason = f"相似度 {review.similarity}%，低于 {MIN_VISUAL_SIMILARITY}% 通过线。"
             raise ValueError(reason + review.reason)
         return review
 
-    def keep_candidate(self, run, key, image, similarity):
+    def keep_candidate(self, run, key, image, similarity, atlas=False):
         with self.guard(run):
             state = self.get(run)
             relative = image.relative_to(self.directory(run)).as_posix()
             state.setdefault("reviewCandidates", {})[key] = {
-                "id": image.parent.name, "file": relative, "similarity": similarity,
+                "id": image.parent.name, "file": relative, "similarity": similarity, "atlas": bool(atlas),
             }
             self.put(state)
 
@@ -577,10 +940,20 @@ class Workflow:
         if generation is None and state["status"] in BUSY:
             raise Conflict("请等待当前生产结束。")
         key = asset["id"]
+        previous = state["assets"].get(key) or {}
+        if generation and generation.get("atlas") and previous.get("master") and previous.get("provenance") != "atlas":
+            kept = deepcopy(previous)
+            kept["atlasArt"] = {
+                "file": image.relative_to(self.directory(state["id"])).as_posix(),
+                "size": list(shape),
+                "similarity": asset.get("similarity"),
+                "version": previous.get("version", 0) + 1,
+            }
+            return kept
         result = {**asset, "master": image.relative_to(self.directory(state["id"])).as_posix(),
                   "size": shape, "version": state["assets"].get(key, {}).get("version", 0) + 1,
                   "generation": generation, "provenance": "fixture" if state["fixture"] else
-                  ("independent" if generation else "uploaded")}
+                  ("atlas" if generation and generation.get("atlas") else "independent" if generation else "uploaded")}
         if uses_measured_box(state["plan"]["layers"], key):
             bounds = measured_visible_bounds(asset, image)
             if bounds:
@@ -604,7 +977,11 @@ class Workflow:
         status = None
         if generation is None and not state["cancel"] and state["status"] not in {"uncertain", "quota_paused"}:
             status = "completed" if len(assets) == state["planned"] else "partial"
-        self.put(state, status, f"{asset['label']} · 版本 {assets[key]['version']} 已发布。")
+        if generation and generation.get("atlas") and assets[key].get("provenance") != "atlas":
+            message = f"图集·{asset['label']} 已另存，单独生成的版本 {assets[key]['version']} 仍保留。"
+        else:
+            message = f"{asset['label']} · 版本 {assets[key]['version']} 已发布。"
+        self.put(state, status, message)
 
     def publish(self, state, assets, revision):
         directory = self.directory(state["id"])

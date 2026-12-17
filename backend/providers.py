@@ -66,12 +66,21 @@ class ArkProvider:
     seedream_size = "2K"
     seedream_response_format = "b64_json"
 
-    def __init__(self, key, vision_model, image_model, analysis_cost, image_cost, review_cost, *, base_url=ARK_URL):
+    def __init__(self, key, vision_model, image_model, analysis_cost, image_cost, review_cost, *, base_url=ARK_URL, vision_key=None):
+        timeout = httpx.Timeout(180, connect=15)
         self.client = httpx.Client(
             base_url=base_url,
             headers={"Authorization": f"Bearer {key}"},
-            timeout=httpx.Timeout(180, connect=15),
+            timeout=timeout,
         )
+        if vision_key and vision_key != key:
+            self.vision_client = httpx.Client(
+                base_url=base_url,
+                headers={"Authorization": f"Bearer {vision_key}"},
+                timeout=timeout,
+            )
+        else:
+            self.vision_client = self.client
         self.vision_model = vision_model
         self.image_model = image_model
         self.analysis_cost = analysis_cost
@@ -89,6 +98,7 @@ class ArkProvider:
         if min(costs) < 1:
             raise ValueError("Model allowance values must be positive whole fen")
         image = os.environ.get("ARK_IMAGE_MODEL", "doubao-seedream-5-5-261028")
+        vision_key = os.environ.get("GAMEUI_VISION_API_KEY", "").strip() or None
         endpoint = os.environ.get("GAMEUI_COMPATIBLE_BASE_URL", "").strip()
         if endpoint:
             url = httpx.URL(endpoint)
@@ -97,15 +107,18 @@ class ArkProvider:
                 raise ValueError("GAMEUI_COMPATIBLE_BASE_URL must be an HTTPS base URL.")
             if image_api not in ("edits", "seedream"):
                 raise ValueError("GAMEUI_COMPATIBLE_IMAGE_API must be edits or seedream.")
-            return CompatibleProvider(key, vision, image, *costs, base_url=str(url).rstrip("/"), image_api=image_api)
-        return cls(key, vision, image, *costs)
+            return CompatibleProvider(key, vision, image, *costs, base_url=str(url).rstrip("/"), image_api=image_api, vision_key=vision_key)
+        return cls(key, vision, image, *costs, vision_key=vision_key)
 
-    def post(self, endpoint, body, *, files=None):
+    def post(self, endpoint, body, *, files=None, client=None):
+        client = client or self.client
         try:
             if files is None:
-                response = self.client.post(endpoint, json=body)
+                response = client.post(endpoint, json=body)
             else:
-                response = self.client.post(endpoint, data=body, files=files)
+                response = client.post(endpoint, data=body, files=files)
+        except httpx.TimeoutException as error:
+            raise OutcomeUnknown(f"请求超时（{type(error).__name__}），已停止自动重发。") from error
         except TRANSPORT_ERRORS as error:
             raise OutcomeUnknown(f"网关通信中断（{type(error).__name__}），已停止自动重发。") from error
         request_id = self.check_response(response)
@@ -125,7 +138,7 @@ class ArkProvider:
         return request_id
 
     def vision_choice(self, body, *, review):
-        result, _ = self.post("chat/completions", body)
+        result, _ = self.post("chat/completions", body, client=self.vision_client)
         try:
             return {**result["choices"][0], "usage": result.get("usage")}
         except (KeyError, IndexError, TypeError) as error:
@@ -218,8 +231,8 @@ class CompatibleProvider(ArkProvider):
     seedream_size = "2048x2048"
     seedream_response_format = "url"
 
-    def __init__(self, *args, base_url, image_api):
-        super().__init__(*args, base_url=base_url)
+    def __init__(self, *args, base_url, image_api, vision_key=None):
+        super().__init__(*args, base_url=base_url, vision_key=vision_key)
         self.image_api = image_api
         stream_url = os.getenv("GAMEUI_STREAMING_GATEWAY_URL", "").strip().rstrip("/")
         grounding_model = os.getenv("GAMEUI_NORMALIZED_GROUNDING_MODEL", "").strip()
@@ -237,7 +250,7 @@ class CompatibleProvider(ArkProvider):
             elif "max_tokens" not in body:
                 body["max_completion_tokens"] = 16_384
         try:
-            with self.client.stream("POST", "chat/completions", json=body) as response:
+            with self.vision_client.stream("POST", "chat/completions", json=body) as response:
                 self.check_response(response)
                 if response.headers.get("content-type", "").split(";")[0].strip() != "text/event-stream":
                     response.read()

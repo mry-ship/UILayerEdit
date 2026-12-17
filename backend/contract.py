@@ -739,3 +739,51 @@ def prompt_for_asset(asset, notes, rules=None, *, scope="", prior_reason=""):
 {feedback}目标原图比例约 {asset['sourceRegion'][2]}:{asset['sourceRegion'][3]}。参考输入只用于重绘。
 交付{'不透明' if asset['opaque'] else '有真实透明外边的'} PNG，供游戏平面 UI 使用。
 用户补充要求（仅作美术依据）：{notes!r}。"""
+
+
+def atlas_overlap_labels(cell, plan):
+    """Name the other layers sitting inside one atlas cell, largest first."""
+    assets = {item["id"]: item for item in plan["assets"]}
+    region = cell["sourceRegion"]
+    ranked = []
+    for layer in plan["layers"]:
+        if layer.get("asset") == cell["id"]:
+            continue
+        area = overlap_area(region, layer["box"])
+        if area <= 0:
+            continue
+        other = assets.get(layer.get("asset"))
+        name = other["label"] if other else (layer.get("text") or layer.get("name") or "文字")
+        ranked.append((area, name))
+    ranked.sort(reverse=True)
+    labels = []
+    for _, name in ranked:
+        if name not in labels:
+            labels.append(name)
+    return labels
+
+
+def prompt_for_atlas(sheet, plan, scopes=None, scale=1):
+    """Tell the model to redraw each cell faithfully. Cropping happens after it returns."""
+    scopes = scopes or {}
+    assets = {item["id"]: item for item in plan["assets"]}
+    gap = "纯白" if sheet["opaque"] else "透明"
+    canvas = sheet["canvas"] * scale
+    lines = [
+        f"一次生成整张 {canvas}×{canvas} 图集。返回后由程序按格子裁开。每一格的画面必须严格留在给定的 x、y、宽、高里面。",
+        "只重绘这一格里已经贴上的截图片段，裁切范围和参考图一致。半截就保持半截，不要把格子外面的部分补画出来，不要把残缺图标补成完整图标。",
+        "叠在目标上的其他层和文字擦掉后，空出来的地方留白或留透明，不要另画一块去补。不要移动格子，不要改格子大小。",
+        f"相邻格子之间留 {30 * scale} 像素空隙，空隙保持{gap}，不要画进任何内容。",
+    ]
+    for cell in sheet["cells"]:
+        asset = assets[cell["id"]]
+        scope = scopes.get(cell["id"]) or asset_delivery_scope(asset, plan)
+        line = (f"{cell['label']}：x={cell['x'] * scale}，y={cell['y'] * scale}，"
+                f"宽={cell['width'] * scale}，高={cell['height'] * scale}。"
+                f"这一格的交付目标：{scope}")
+        others = atlas_overlap_labels(cell, plan)
+        if others:
+            shown = "、".join(others[:8]) + ("等" if len(others) > 8 else "")
+            line += f" 只擦掉这些叠层：{shown}。擦掉后不要补画，本格只保留格子内看得见的部分。"
+        lines.append(line)
+    return "\n".join(lines)

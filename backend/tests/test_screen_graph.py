@@ -175,6 +175,9 @@ def test_pre_graph_plan_remains_resumable(tmp_path, db_url):
     project = flow.create_project("历史计划")["id"]
     old = Workflow(tmp_path, Fixture())
     run = old.create(project, "子区", "", "professional", 12, PHOTO.read_bytes(), [2048, 1152])
+    legacy = old.get(run)
+    legacy["scope"] = "slice"
+    old.put(legacy)
     old.analyze(run)
     state = old.get(run)
     assert state["scope"] == "slice" and state["status"] == "awaiting_confirmation"

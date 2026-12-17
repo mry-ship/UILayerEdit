@@ -110,7 +110,7 @@ async function start(){
       <p v-else-if="health&&!health.provider" class="warning"><Info :size="16"/>真实模型服务未配置。可上传原图并打开工作台。</p>
       <p v-if="error" role="alert" class="error-line">{{error}}</p>
       <button :disabled="!ready" class="primary create-submit"><Sparkles/>{{busy?'正在提交':health&&!health.provider?'保存原图并打开工作台':'开始智能分析'}}</button>
-      <p class="helper center"><Info :size="15"/> {{health?.scope==='m3-screen'?'按整张截图规划，可在确认时调整生产范围。':'本次生产一个可验收子区。'}}</p>
+      <p class="helper center"><Info :size="15"/> 按整张截图规划，可在确认时调整生产范围。</p>
     </section>
   </form>
 </main>

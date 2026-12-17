@@ -103,6 +103,8 @@ def runtime_flow(flow):
     finally:
         if scoped.provider:
             scoped.provider.client.close()
+            if scoped.provider.vision_client is not scoped.provider.client:
+                scoped.provider.vision_client.close()
 
 
 def authorize_token(auth: HTTPAuthorizationCredentials):
