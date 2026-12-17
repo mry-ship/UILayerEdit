@@ -36,10 +36,9 @@ function matchesAsset(a:Asset, atlas=false){
 function markedName(label:string, atlas?:boolean){
   return atlas?`图集·${label}`:label
 }
-const filtered=computed(()=>assets.value.filter(asset=>matchesAsset(asset)))
 const filteredCandidates=computed(()=>candidates.value.filter(row=>matchesAsset(row.asset,!!row.review.atlas)))
-const atlasResults=computed(()=>filtered.value.filter(asset=>!!asset.atlasArt||asset.provenance==='atlas'))
-const soloResults=computed(()=>filtered.value.filter(asset=>asset.provenance!=='atlas'))
+const atlasResults=computed(()=>assets.value.filter(asset=>(!!asset.atlasArt||asset.provenance==='atlas')&&matchesAsset(asset,true)))
+const soloResults=computed(()=>assets.value.filter(asset=>asset.provenance!=='atlas'&&matchesAsset(asset)))
 const atlasCandidateResults=computed(()=>filteredCandidates.value.filter(row=>row.review.atlas))
 const soloCandidateResults=computed(()=>filteredCandidates.value.filter(row=>!row.review.atlas))
 const instances=computed(()=>task.value?.plan?.layers??[])
@@ -71,14 +70,19 @@ const sections=computed(()=>{
 const currentLayer=computed(()=>instances.value.find(row=>row.instanceId===selected.value))
 const key=computed(()=>currentLayer.value?.asset??selected.value)
 const current=computed(()=>task.value?.assets[key.value])
-const viewingAtlas=computed(()=>atlasPick.value&&!!current.value?.atlasArt)
 const currentCandidate=computed(()=>task.value?.reviewCandidates?.[key.value])
+const viewingAtlas=computed(()=>atlasPick.value&&!!current.value?.atlasArt)
+const redoingAtlas=computed(()=>atlasPick.value&&(viewingAtlas.value||current.value?.provenance==='atlas'||!!currentCandidate.value?.atlas))
+const redoHint=computed(()=>{
+  if(redoingAtlas.value&&current.value&&current.value.provenance!=='atlas') return '开始重做只更换这张图集拆分，单独生成的版本保持不动。'
+  if(redoingAtlas.value) return '开始重做这张图集拆分。'
+  return '候选通过审核后切换。'
+})
 const assetSource=computed(()=>{
   if(!current.value&&!currentCandidate.value) return '待生成'
   if(current.value?.provenance==='fixture') return '测试素材'
   if(current.value?.provenance==='uploaded') return '用户上传'
-  if(atlasPick.value&&current.value?.atlasArt) return '图集混合拆分'
-  if(current.value?.provenance==='atlas'||(!current.value&&currentCandidate.value?.atlas)) return '图集混合拆分'
+  if(redoingAtlas.value||current.value?.provenance==='atlas') return '图集混合拆分'
   return '独立生成'
 })
 const plannedAsset=computed(()=>plannedById.value.get(key.value))
@@ -203,7 +207,7 @@ function atlasSprite(asset:Asset){return url+'/assets/'+asset.id+'.png?source=at
 function candidateSprite(id:string,reviewId:string){return url+'/assets/'+id+'.png?candidate='+reviewId}
 function layerLabel(layer:Layer){return plannedById.value.get(layer.asset??'')?.label??layer.text??layer.rule??layer.instanceId}
 function atlasInstance(sheet:AtlasSheet,cell:AtlasCell){
-  return instances.value.find(layer=>layer.asset===cell.id&&layer.section===sheet.section)
+  return instances.value.find(layer=>layer.asset===cell.id&&layer.section===(cell.section||sheet.section))
     ??instances.value.find(layer=>layer.asset===cell.id)
 }
 function singleInstance(item:AtlasSingle){
@@ -329,7 +333,7 @@ async function action(path:string,body:unknown){
   catch(e){error.value=(e as Error).message;return false}
   finally{pending.value=false}
 }
-async function regenerate(){if(await action('/assets/'+key.value+'/regenerate',{notes:notes.value,atlas:viewingAtlas.value})){dialog.value='';notes.value=''}}
+async function regenerate(){if(await action('/assets/'+key.value+'/regenerate',{notes:notes.value,atlas:redoingAtlas.value})){dialog.value='';notes.value=''}}
 async function replace(event:Event){
  const input=event.target as HTMLInputElement, file=input.files?.[0];input.value=''
  if(!file)return
@@ -543,7 +547,7 @@ async function fullscreen(){try{if(document.fullscreenElement)await document.exi
               <select v-model="category" aria-label="资产分类"><option value="">全部分类</option><option v-for="c in categories" :key="c" :value="c">{{labels[c]??c}}</option></select>
             </div>
           </div>
-          <div v-if="filtered.length||filteredCandidates.length" ref="galleryItems" class="shelf-groups">
+          <div v-if="atlasResults.length||soloResults.length||filteredCandidates.length" ref="galleryItems" class="shelf-groups">
             <section>
               <h3 class="shelf-group-title">图集混合拆分</h3>
               <div v-if="atlasResults.length||atlasCandidateResults.length" class="shelf-items">
@@ -551,7 +555,7 @@ async function fullscreen(){try{if(document.fullscreenElement)await document.exi
                   <div class="checker similarity-preview"><img :src="a.atlasArt?atlasSprite(a):sprite(a.id)" alt="" loading="lazy"><SimilarityBadge v-if="a.atlasArt?a.atlasArt.similarity!=null:generatedAsset(a)" :score="a.atlasArt?.similarity??a.similarity"/></div><span :title="markedName(a.label,true)">{{markedName(a.label,true)}}</span><small>图集拆分 · {{labels[a.category]??a.category}}</small>
                 </button>
                 <button v-for="{asset,review} in atlasCandidateResults" :key="'atlas-candidate-'+review.id" class="candidate-card"
-                  :class="{chosen:key===asset.id}" :aria-pressed="key===asset.id" :aria-label="'查看图集拆分 '+markedName(asset.label,true)" @click="selectAsset(asset.id)">
+                  :class="{chosen:key===asset.id&&atlasPick}" :aria-pressed="key===asset.id&&atlasPick" :aria-label="'查看图集拆分 '+markedName(asset.label,true)" @click="selectAsset(asset.id,true)">
                   <div class="checker similarity-preview"><img :src="candidateSprite(asset.id,review.id)" alt="" loading="lazy"><SimilarityBadge :score="review.similarity"/></div>
                   <span :title="markedName(asset.label,true)">{{markedName(asset.label,true)}}</span><small>图集拆分 · 未通过</small>
                 </button>
@@ -640,7 +644,7 @@ async function fullscreen(){try{if(document.fullscreenElement)await document.exi
       </div>
       <div class="inspector-meta">
         <div class="inspector-name">
-          <h3>{{markedName(art.label, viewingAtlas||current?.provenance==='atlas'||(!current&&!!currentCandidate?.atlas))}}</h3>
+          <h3>{{markedName(art.label, redoingAtlas||current?.provenance==='atlas')}}</h3>
           <span v-if="assetStage(key)" class="asset-stage">{{assetStage(key)}}</span>
         </div>
         <dl><div><dt>资产类型</dt><dd>{{labels[art.category]??art.category}}</dd></div><div><dt>图片尺寸</dt><dd>{{(viewingAtlas?current?.atlasArt?.size:art.size)?.join(' × ')??'待生产'}}</dd></div><div><dt>文件格式</dt><dd>{{art.opaque?'PNG':'RGBA PNG'}}</dd></div><div><dt>复用次数</dt><dd>{{related}} 个实例</dd></div><div><dt>交付版本</dt><dd>{{(viewingAtlas?current?.atlasArt?.version:current?.version)??'—'}}</dd></div><div><dt>来源</dt><dd>{{assetSource}}</dd></div></dl>
@@ -673,7 +677,7 @@ async function fullscreen(){try{if(document.fullscreenElement)await document.exi
       <label v-for="[value,label] in [['png','透明 PNG'],['manifest','Manifest JSON'],['standard','标准工程包'],['unity','Unity UGUI 工程导入包']]" :key="value"><input type="radio" v-model="format" :value="value">{{label}}</label>
       <a class="primary" :href="url+'/export?format='+format+(approved?'&reviewed='+task?.revision:'')" @click="dialog=''"><Download/>下载</a>
     </div>
-    <form class="modal-body" v-else @submit.prevent="regenerate"><p>{{viewingAtlas?markedName(art?.label??'',true):art?.label}} · 影响 {{related}} 个实例。{{viewingAtlas?'开始重做只更换这张图集拆分，单独生成的版本保持不动。':'候选通过审核后切换。'}}</p><div class="regenerate-previews"><figure><div class="checker"><img :src="url+'/assets/'+key+'/reference'" alt="原图局部参考"></div><figcaption>原图局部参考</figcaption></figure><figure v-if="current"><div class="checker similarity-preview"><img :src="viewingAtlas?atlasSprite(current):sprite(current.id)" :alt="viewingAtlas?markedName(current.label,true):'当前独立资产'"><SimilarityBadge v-if="viewingAtlas?current.atlasArt?.similarity!=null:generatedAsset(current)" :score="viewingAtlas?current.atlasArt?.similarity:current.similarity"/></div><figcaption>{{viewingAtlas?'图集混合拆分':'当前独立资产'}}</figcaption></figure></div><label for="redo-notes">补充修改要求</label><textarea id="redo-notes" v-model="notes" maxlength="200" rows="3"/><button class="primary" :disabled="pending"><Sparkles/>开始重做</button></form>
+    <form class="modal-body" v-else @submit.prevent="regenerate"><p>{{redoingAtlas?markedName(art?.label??'',true):art?.label}} · 影响 {{related}} 个实例。{{redoHint}}</p><div class="regenerate-previews"><figure><div class="checker"><img :src="url+'/assets/'+key+'/reference'" alt="原图局部参考"></div><figcaption>原图局部参考</figcaption></figure><figure v-if="current"><div class="checker similarity-preview"><img :src="viewingAtlas?atlasSprite(current):sprite(current.id)" :alt="redoingAtlas?markedName(current.label,true):'当前独立资产'"><SimilarityBadge v-if="viewingAtlas?current.atlasArt?.similarity!=null:generatedAsset(current)" :score="viewingAtlas?current.atlasArt?.similarity:current.similarity"/></div><figcaption>{{redoingAtlas?'图集混合拆分':'当前独立资产'}}</figcaption></figure></div><label for="redo-notes">补充修改要求</label><textarea id="redo-notes" v-model="notes" maxlength="200" rows="3"/><button class="primary" :disabled="pending"><Sparkles/>开始重做</button></form>
    </section>
  </div>
 </div>

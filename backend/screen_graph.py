@@ -30,6 +30,17 @@ def config(run):
     return {"configurable": {"thread_id": run}}
 
 
+def redo_jobs(state):
+    """Jobs for one regenerating batch: a mixed sheet, its leftover singles, or one asset redo."""
+    mix = state.get("mix")
+    if mix:
+        sheets = [("atlas", sheet, "") for sheet in mix.get("sheets") or []]
+        singles = [("asset", key, "") for key in mix.get("singles") or []]
+        return sheets + singles
+    redo = state["redo"]
+    return [("asset", redo["asset"], redo.get("notes") or "")]
+
+
 def compiled(db):
     # The saver uses background threads and psycopg pipelines. Serialize graph-node SQL
     # with checkpoint I/O on the same transaction connection.
@@ -46,7 +57,7 @@ def compiled(db):
             elif screen["phase"] == "resume":
                 return {}
             elif screen["phase"] == "redo":
-                items = [("asset", state["redo"]["asset"], state["redo"]["notes"])]
+                items = redo_jobs(state)
             else:
                 items = [("asset", asset["id"], "") for asset in state["plan"]["assets"]]
             with db.cursor() as cur:

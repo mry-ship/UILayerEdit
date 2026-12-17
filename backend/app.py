@@ -167,6 +167,7 @@ def create_app(root: Path, provider=None, *, synchronous=False, database_url=Non
         state.pop("notes", None)
         state.pop("budget", None)
         state.pop("versionHistory", None)
+        state.pop("mix", None)
         state.pop("reviewHandoffs", None)
         attempts = state.pop("attempts", [])
         if state["status"] == "analyzing" and not state.get("analysisPhase") and attempts:

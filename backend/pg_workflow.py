@@ -17,7 +17,12 @@ from .billing import check_project_available, reserve
 from .artifacts import ArtifactUnavailable, S3Artifacts, file_hash
 from .contract import ui_pack
 from .skill_rules import active_skill, delivery_overrides
+from .atlas import find_sheet
 from .workflow import BUSY, Conflict, QuotaUnavailable, Workflow, export_zip_name
+
+
+def production_kind(kind):
+    return kind in {"asset", "atlas"}
 
 
 class LostLease(Exception):
@@ -304,7 +309,7 @@ class PgWorkflow(Workflow):
         elif status == "producing":
             tasks = [("asset", asset["id"], "") for asset in state["plan"]["assets"]]
         elif status == "regenerating":
-            tasks = [("asset", state["redo"]["asset"], state["redo"]["notes"])]
+            tasks = screen_graph.redo_jobs(state)
         else:
             tasks = []
         for kind, asset, notes in tasks:
@@ -318,9 +323,9 @@ class PgWorkflow(Workflow):
                 or not (cancelled or state["status"] == "uncertain" and not state["cancel"])):
             return options
         with self.connection() as db:
-            jobs = db.execute("""SELECT count(*) FILTER (WHERE kind='asset') AS assets,
-                                  count(*) FILTER (WHERE status='working' AND (kind='asset' OR NOT applied)) AS active,
-                                  count(*) FILTER (WHERE kind='asset' AND NOT touched_provider
+            jobs = db.execute("""SELECT count(*) FILTER (WHERE kind IN ('asset','atlas')) AS assets,
+                                  count(*) FILTER (WHERE status='working' AND (kind IN ('asset','atlas') OR NOT applied)) AS active,
+                                  count(*) FILTER (WHERE kind IN ('asset','atlas') AND NOT touched_provider
                                     AND (status='stopped' OR (%s AND status='cancelled'))) AS unsent
                                   FROM gameui_jobs WHERE run_id=%s AND batch=%s""",
                               (cancelled, state["id"], state["batch"])).fetchone()
@@ -333,14 +338,14 @@ class PgWorkflow(Workflow):
             return []
         historical = [key for key, detail in state["failures"].items() if detail == QuotaUnavailable.message]
         with self.connection() as db:
-            rows = db.execute("""SELECT id,asset,touched_provider FROM gameui_jobs
-                                 WHERE run_id=%s AND batch=%s AND kind='asset'
+            rows = db.execute("""SELECT id,asset,kind,touched_provider FROM gameui_jobs
+                                 WHERE run_id=%s AND batch=%s AND kind IN ('asset','atlas')
                                    AND (status='quota_paused' OR
                                         (status='failed' AND NOT touched_provider AND asset=ANY(%s)))
                                  ORDER BY id""", (state["id"], state["batch"], historical)).fetchall()
         handoffs = state.get("reviewHandoffs", {})
         return [row for row in rows if not row["touched_provider"] or
-                handoffs.get(row["asset"], {}).get("job") == row["id"]]
+                any(item.get("job") == row["id"] for item in handoffs.values())]
 
     def quota_running(self, state):
         with self.connection() as db:
@@ -352,9 +357,21 @@ class PgWorkflow(Workflow):
         rows = self.quota_jobs(state)
         if not rows:
             return None
-        return {"unsent": [row["asset"] for row in rows if not row["touched_provider"]],
-                "reviewPending": [row["asset"] for row in rows if row["touched_provider"]],
-                "canResume": not self.quota_running(state)}
+        handoffs = state.get("reviewHandoffs") or {}
+        unsent, pending = [], []
+        for row in rows:
+            if row["touched_provider"]:
+                matched = [key for key, item in handoffs.items() if item.get("job") == row["id"]]
+                pending.extend(matched or [row["asset"]])
+            elif row.get("kind") == "atlas":
+                sheet = find_sheet(state.get("plan"), row["asset"])
+                if sheet is None:
+                    unsent.append(row["asset"])
+                else:
+                    unsent.extend(cell["id"] for cell in sheet["cells"])
+            else:
+                unsent.append(row["asset"])
+        return {"unsent": unsent, "reviewPending": pending, "canResume": not self.quota_running(state)}
 
     def resume(self, run):
         with self.guard(run):
@@ -375,7 +392,7 @@ class PgWorkflow(Workflow):
                 screen_graph.advance(db, state, start="plan")
                 return 0
             count = db.execute("""UPDATE gameui_jobs SET status='queued',owner=NULL,lease_until=NULL
-                                  WHERE run_id=%s AND batch=%s AND kind='asset' AND NOT touched_provider
+                                  WHERE run_id=%s AND batch=%s AND kind IN ('asset','atlas') AND NOT touched_provider
                                     AND (status='stopped' OR (%s AND status='cancelled'))""",
                                (run, state["batch"], cancelled)).rowcount
             state["status"] = "producing"
@@ -442,15 +459,15 @@ class PgWorkflow(Workflow):
                     row["job"] = job["id"]
         super().update_summary(state, status, message)
 
-    def keep_candidate(self, run, key, image, similarity):
+    def keep_candidate(self, run, key, image, similarity, atlas=False):
         state = self.get(run)
         if not self.object_store(state):
-            return super().keep_candidate(run, key, image, similarity)
+            return super().keep_candidate(run, key, image, similarity, atlas)
         relative = image.relative_to(self.directory(run)).as_posix()
         record = self.stage_file(state, relative, image, self.known_objects(run))
         with self.guard(run):
             self.record_files([record])
-            super().keep_candidate(run, key, image, similarity)
+            super().keep_candidate(run, key, image, similarity, atlas)
 
     def defer_review(self, run, asset, reference, image, scope, size, generation):
         job = getattr(self.context, "job", None)
@@ -477,14 +494,31 @@ class PgWorkflow(Workflow):
             }
             state.setdefault("reviewCandidates", {})[key] = {
                 "id": image.parent.name, "file": image_path, "similarity": None,
+                "atlas": bool((generation or {}).get("atlas")),
             }
             self.put(state)
 
     def continue_asset_review(self, state, job):
-        key = job["asset"]
-        handoff = state.get("reviewHandoffs", {}).get(key)
-        if (not handoff or handoff["job"] != job["id"] or
-                any(attempt["kind"] == "review" and attempt.get("job") == job["id"] for attempt in state["attempts"])):
+        if job.get("kind") == "atlas":
+            keys = [key for key, handoff in (state.get("reviewHandoffs") or {}).items()
+                    if handoff.get("job") == job["id"]]
+            if not keys:
+                return False
+            for key in keys:
+                self._finish_handoff(state, job, key, review_for_asset=True)
+            # The sheet is settled once every deferred cell has been reviewed. Record that
+            # before the worker returns, so a crash cannot turn a finished sheet into a failure.
+            self.mark_sheet_applied()
+            return True
+        return self._finish_handoff(state, job, job["asset"], review_for_asset=False)
+
+    def _finish_handoff(self, state, job, key, *, review_for_asset):
+        handoff = (state.get("reviewHandoffs") or {}).get(key)
+        if not handoff or handoff["job"] != job["id"]:
+            return False
+        if any(attempt["kind"] == "review" and attempt.get("job") == job["id"]
+               and (not review_for_asset or attempt.get("asset") == key)
+               for attempt in state["attempts"]):
             return False
         run = state["id"]
         asset = next(item for item in state["plan"]["assets"] if item["id"] == key)
@@ -495,8 +529,10 @@ class PgWorkflow(Workflow):
             working = self.directory(run) / "attempt_files" / uuid4().hex
             working.mkdir(parents=True)
             reference, image = (Path(shutil.copyfile(source, working / source.name)) for source in (reference, image))
+        generation = handoff["generation"]
         self.review_and_publish(run, {**asset, "sourceRegion": handoff["region"]}, reference, image,
-                                handoff["scope"], handoff["size"], handoff["generation"])
+                                handoff["scope"], handoff["size"], generation,
+                                bool((generation or {}).get("atlas")))
         return True
 
     def stage_revision(self, state, assets, revision, known, candidate=None):
@@ -573,18 +609,30 @@ class PgWorkflow(Workflow):
     def commit_asset(self, state, assets, asset, revision, generation, *, deferred=False):
         if generation is None:
             waiting = self.quota_jobs(state)
-            replaced = [row["id"] for row in waiting if row["asset"] == asset["id"]]
+            handoffs = state.get("reviewHandoffs") or {}
+            covered = [row for row in waiting if row["asset"] == asset["id"] or (
+                row.get("kind") == "atlas" and handoffs.get(asset["id"], {}).get("job") == row["id"])]
+            handoffs.pop(asset["id"], None)
+            replaced = [row["id"] for row in covered if row.get("kind") != "atlas" or not any(
+                item.get("job") == row["id"] for item in handoffs.values())]
             if replaced:
                 self.context.db.execute("UPDATE gameui_jobs SET status='done',applied=true WHERE id=ANY(%s)",
                                         (replaced,))
-                state.get("reviewHandoffs", {}).pop(asset["id"], None)
             if waiting and not state["cancel"] and state["status"] != "uncertain":
                 state["status"] = "quota_paused" if len(waiting) > len(replaced) else "partial"
         super().commit_asset(state, assets, asset, revision, generation, deferred=deferred)
 
     def mark_applied(self):
         job = getattr(self.context, "job", None)
-        if job:
+        # One published cell is not the whole sheet. applied is set only after every cell is settled.
+        if job and job["kind"] != "atlas":
+            self.context.db.execute("UPDATE gameui_jobs SET applied=true WHERE id=%s", (job["id"],))
+
+    def mark_sheet_applied(self):
+        job = getattr(self.context, "job", None)
+        if not job or job["kind"] != "atlas":
+            return
+        with self.guard(job["run_id"]):
             self.context.db.execute("UPDATE gameui_jobs SET applied=true WHERE id=%s", (job["id"],))
 
     def claim(self, owner, lease_seconds):
@@ -594,7 +642,9 @@ class PgWorkflow(Workflow):
                     SELECT j.id FROM gameui_jobs j JOIN gameui_runs r ON r.id=j.run_id
                     WHERE (j.status='queued' OR (j.status='working' AND j.lease_until<=clock_timestamp()))
                     AND (r.state->>'fixture')::boolean=%s
-                    ORDER BY (COALESCE(r.state->'reviewHandoffs','{}'::jsonb) ? j.asset) DESC, j.id
+                    ORDER BY ((COALESCE(r.state->'reviewHandoffs','{}'::jsonb) ? j.asset) OR EXISTS (
+                        SELECT 1 FROM jsonb_each(COALESCE(r.state->'reviewHandoffs','{}'::jsonb)) AS handoff(key, value)
+                        WHERE handoff.value->>'job' = j.id::text)) DESC, j.id
                     FOR UPDATE OF j SKIP LOCKED LIMIT 1
                 )
                 UPDATE gameui_jobs j SET status='working', owner=%s, fence=j.fence+1,
@@ -621,13 +671,13 @@ class PgWorkflow(Workflow):
                 outcome = "uncertain"
                 detail = detail or "供应商请求结果待核实。"
             current_job = db.execute("SELECT applied,touched_provider FROM gameui_jobs WHERE id=%s", (job["id"],)).fetchone()
-            if job["kind"] == "asset" and not current_job["touched_provider"]:
+            if production_kind(job["kind"]) and not current_job["touched_provider"]:
                 if state["cancel"]:
                     outcome, detail = "cancelled", ""
                 elif state["status"] == "uncertain":
                     outcome, detail = "stopped", ""
             applied = current_job["applied"]
-            if applied and job["kind"] == "asset" and not unresolved:
+            if applied and production_kind(job["kind"]) and not unresolved:
                 # Publication committed before the Worker lost its finalization transaction.
                 outcome, detail = "done", ""
             db.execute("UPDATE gameui_jobs SET status=%s,lease_until=NULL WHERE id=%s", (outcome, job["id"]))
@@ -646,19 +696,32 @@ class PgWorkflow(Workflow):
                 db.execute("UPDATE gameui_jobs SET status='stopped' WHERE run_id=%s AND batch=%s AND status='queued'",
                            (run,job["batch"]))
             if outcome == "quota_paused":
-                db.execute("""UPDATE gameui_jobs SET status='quota_paused' WHERE run_id=%s AND batch=%s
-                              AND kind='asset' AND status='queued' AND (NOT touched_provider OR asset=ANY(%s))""",
-                           (run, job["batch"], list(state.get("reviewHandoffs", {}))))
+                handoffs = state.get("reviewHandoffs") or {}
+                paused_jobs = [item["job"] for item in handoffs.values() if isinstance(item.get("job"), int)]
+                job_match = " OR id=ANY(%s)" if paused_jobs else ""
+                params = [run, job["batch"], list(handoffs)]
+                if paused_jobs:
+                    params.append(paused_jobs)
+                db.execute(f"""UPDATE gameui_jobs SET status='quota_paused' WHERE run_id=%s AND batch=%s
+                              AND kind IN ('asset','atlas') AND status='queued'
+                              AND (NOT touched_provider OR asset=ANY(%s){job_match})""", params)
                 detail = ""
             if job["asset"]:
                 state.setdefault("assetPhases", {}).pop(job["asset"], None)
                 state.setdefault("assetPhaseStarted", {}).pop(job["asset"], None)
-                if outcome != "quota_paused":
-                    state.get("reviewHandoffs", {}).pop(job["asset"], None)
-                if detail:
+                handoffs = state.get("reviewHandoffs")
+                if outcome != "quota_paused" and handoffs is not None:
+                    if job.get("kind") == "atlas":
+                        if outcome == "done":
+                            for key, item in list(handoffs.items()):
+                                if item.get("job") == job["id"]:
+                                    handoffs.pop(key, None)
+                    else:
+                        handoffs.pop(job["asset"], None)
+                planned = {asset["id"] for asset in (state.get("plan") or {}).get("assets", [])}
+                if detail and job["asset"] in planned:
                     state["failures"][job["asset"]] = detail
-                    label = next((asset["label"] for asset in state["plan"]["assets"]
-                                  if asset["id"] == job["asset"]), job["asset"])
+                    label = next(asset["label"] for asset in state["plan"]["assets"] if asset["id"] == job["asset"])
                     detail = f"{label} · {detail}"
             if job["kind"] == "analysis":
                 if outcome in {"uncertain","failed","cancelled"}:

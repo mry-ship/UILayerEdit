@@ -118,6 +118,41 @@ BEGIN
     END IF;
 END $$;
 
+DO $$
+DECLARE
+    old_name text;
+BEGIN
+    FOR old_name IN
+        SELECT con.conname
+        FROM pg_constraint con
+        JOIN pg_class rel ON rel.oid = con.conrelid
+        JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+        WHERE nsp.nspname = current_schema()
+          AND rel.relname = 'gameui_jobs'
+          AND con.contype = 'c'
+          AND pg_get_constraintdef(con.oid) ILIKE '%kind%'
+          AND pg_get_constraintdef(con.oid) NOT ILIKE '%''atlas''%'
+    LOOP
+        EXECUTE format('ALTER TABLE gameui_jobs DROP CONSTRAINT %I', old_name);
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint con
+        JOIN pg_class rel ON rel.oid = con.conrelid
+        JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+        WHERE nsp.nspname = current_schema()
+          AND rel.relname = 'gameui_jobs'
+          AND con.conname = 'gameui_jobs_kind_check'
+    ) THEN
+        BEGIN
+            ALTER TABLE gameui_jobs ADD CONSTRAINT gameui_jobs_kind_check
+                CHECK (kind IN ('analysis', 'asset', 'atlas'));
+        EXCEPTION WHEN duplicate_object THEN
+            NULL;
+        END;
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS gameui_job_events (
     job_id bigint PRIMARY KEY REFERENCES gameui_jobs(id),
     run_id text NOT NULL REFERENCES gameui_runs(id),

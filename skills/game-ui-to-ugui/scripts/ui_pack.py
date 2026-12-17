@@ -48,8 +48,9 @@ def path_for(base, name):
     require(isinstance(name, str) and name and ":" not in name, f"Unsafe PNG path: {name!r}")
     parts = name.replace("\\", "/").split("/")
     require(all(part not in ("", ".", "..") for part in parts), f"Unsafe PNG path: {name}")
-    path = base.joinpath(*parts).resolve()
-    require(path.is_relative_to(base) and path.suffix.lower() == ".png" and path.is_file(),
+    root = Path(base).resolve()
+    path = root.joinpath(*parts).resolve()
+    require(path.is_relative_to(root) and path.suffix.lower() == ".png" and path.is_file(),
             f"Missing or unsafe PNG: {name}")
     return path
 

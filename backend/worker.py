@@ -8,9 +8,20 @@ from uuid import uuid4
 
 from .admin import runtime_flow
 from .contract import ROOT
-from .pg_workflow import LostLease, PgWorkflow
+from .pg_workflow import LostLease, PgWorkflow, production_kind
 from .providers import ArkProvider, OutcomeUnknown
 from .workflow import QuotaUnavailable
+
+
+def perform_production(flow, job, state):
+    run = job["run_id"]
+    if job["kind"] == "atlas":
+        return flow.produce_atlas(run, job["asset"], finish=False)
+    asset = next(item for item in state["plan"]["assets"] if item["id"] == job["asset"])
+    redo = state.get("redo") or {}
+    atlas = bool(redo.get("atlas") and redo.get("asset") == asset["id"])
+    flow.make_asset(run, asset, job.get("notes") or "", atlas=atlas)
+    return "continue"
 
 
 def work_once(flow, owner, lease_seconds=60):
@@ -53,15 +64,19 @@ def work_once(flow, owner, lease_seconds=60):
             status = flow.get(run)["status"]
             flow.finish(job, status if status in {"uncertain","failed","cancelled"} else "done")
         else:
-            asset = next(item for item in state["plan"]["assets"] if item["id"] == job["asset"])
-            flow.make_asset(run, asset, job["notes"])
-            flow.finish(job, "done")
+            result = perform_production(flow, job, state)
+            if job["kind"] == "atlas" and result == "stop":
+                flow.finish(job, "uncertain")
+            elif job["kind"] == "atlas" and result is None:
+                flow.finish(job, "failed", "图集不在当前计划中。")
+            else:
+                flow.finish(job, "done")
     except LostLease:
         logging.warning("Worker lost lease on job %s", job["id"])
     except Exception as error:
         try:
             outcome = ("uncertain" if isinstance(error, OutcomeUnknown) else
-                       "quota_paused" if job["kind"] == "asset" and isinstance(error, QuotaUnavailable) else "failed")
+                       "quota_paused" if production_kind(job["kind"]) and isinstance(error, QuotaUnavailable) else "failed")
             flow.finish(job, outcome, str(error)[:300] or "任务执行失败。")
         except LostLease:
             logging.warning("Expired worker could not finish job %s", job["id"])

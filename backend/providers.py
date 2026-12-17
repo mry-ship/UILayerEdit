@@ -73,19 +73,23 @@ class ArkProvider:
             headers={"Authorization": f"Bearer {key}"},
             timeout=timeout,
         )
+        self._dedicated_vision = None
         if vision_key and vision_key != key:
-            self.vision_client = httpx.Client(
+            self._dedicated_vision = httpx.Client(
                 base_url=base_url,
                 headers={"Authorization": f"Bearer {vision_key}"},
                 timeout=timeout,
             )
-        else:
-            self.vision_client = self.client
+
         self.vision_model = vision_model
         self.image_model = image_model
         self.analysis_cost = analysis_cost
         self.image_cost = image_cost
         self.review_cost = review_cost
+
+    @property
+    def vision_client(self):
+        return self._dedicated_vision or self.client
 
     @classmethod
     def from_env(cls):
